@@ -24,8 +24,19 @@
   - **规则 B `beats`：伴奏比原谱少响的总拍数最少**（同代价时改弦音符更少优先）。
 - 两项代价：`changed_strings`（改弦音符数，改弦必伴随保音高移品）、
   `lost_beats = Σ(伴奏原时值 − 新时值)`。
-- 求解器是带分支定界的精确回溯（候选弦位 ≤3、冲突图为旋律×伴奏二分图），
-  结果再用同一分析引擎复核 `verified_clean=true`；随机小谱与暴力枚举逐项一致。
+- 同一伴奏音有多次同弦后拨时，缩短量只按**最早一次**（即最大
+  `kill = 原时值 − 到最早后拨的间隔`）计算，不取各次之和。
+- 求解器为**连通分量分解 + 二分图一侧精确分支定界**（纯标准库）：
+  把旋律×伴奏的永久/软冲突边拆成独立分量；固定旋律侧弦位后各伴奏音
+  可独立择优，旋律侧（≤32 变量、候选音位 ≤3）用带可采纳下界（永久
+  图最小点覆盖/最大匹配、软边 max-kill 下界）的分支定界求两条规则各自
+  的精确最优代价对，再在分量内按旧口径的候选音位下标字典序做同价
+  tie-break。32+32 个「1弦0品 E4、每拍 1 拍」的重复撞弦长谱两规则
+  合计约 0.01 s（旧全局回溯会搜索 3^32 前缀而拖垮 30 s gunicorn
+  worker）；结果再用同一分析引擎复核 `verified_clean=true`；3026 组
+  随机/同构小谱的选中音位与时值与旧求解器逐项一致，120 组随机小谱
+  与暴力枚举代价逐项一致，另有 2000 组 64 音级 fuzz 全部快速且复核
+  全响满。
 - 若约束无解（典型：两个音的音高在 0–12 品内都只能落在同一根弦，且为同拍撞弦或
   旋律更早被伴奏后拨），返回中文无解原因；**原谱分析与试听完全不受影响**。
 
@@ -38,13 +49,22 @@ app/
   templates/index.html
   static/app.js      # 录入表格、32 拍格、分析标注、Web Audio 拨弦合成、修谱交互
   static/style.css
-tests/test_engine.py # 23 项 unittest（规则场景 + 120 组随机谱暴力对照 + 64 音压力 + 路由）
-scripts/verify_demo.py      # 对运行中服务的 33 项端到端场景核验（题目两次试演）
-scripts/browser_smoke.mjs   # jsdom 浏览器全流程冒烟（25 项，需另装 jsdom）
+tests/test_engine.py # 28 项 unittest（规则场景 + 120 组随机谱暴力对照 + 长谱回归
+                     # （32 拍重复撞弦/末拍 E2 无解/长音多次后拨/同价音位顺序）+ 路由）
+scripts/verify_demo.py        # 对运行中服务的 33 项端到端场景核验（题目两次试演）
+scripts/verify_long_score.py  # 长谱修复 29 项 HTTP 核验（三场景 + 耗时，对齐 30s 时限）
+scripts/browser_smoke.mjs     # jsdom 浏览器全流程冒烟（25 项，需另装 jsdom）
+scripts/browser_long_smoke.mjs# jsdom 长谱网页流程冒烟（18 项：新按钮/代价/点拍/无解）
 Dockerfile
 docker-compose.yml
 requirements.txt
 ```
+
+页面录入区新增两个一键长谱按钮：「载入长谱：32拍重复撞弦」（64 个
+1弦0品 E4 一拍音）与「载入长谱末拍无解」（第 32 拍为两个 6弦0品 E2），
+便于在浏览器中直接复现本轮问题；修谱结果只有在 `verified_clean=true`
+（引擎逐音复核全部响满新时值）时才展示新谱与两条规则代价并切换到新谱
+拍格试听。
 
 ## 用 Docker Compose 启动（推荐交付方式）
 
@@ -66,7 +86,8 @@ PYTHONPATH=. .venv/bin/gunicorn --bind 0.0.0.0:8000 app.server:app
 ```
 
 打开 http://localhost:8000 。页面默认已载入「旋律截断伴奏」示例并自动分析；
-也可点「载入无解示例」。
+也可点「载入长谱：32拍重复撞弦」复现本轮长谱送修（或「载入长谱末拍无解」、
+「载入无解示例」）。
 
 ## HTTP API
 
@@ -104,12 +125,51 @@ PYTHONPATH=. .venv/bin/gunicorn --bind 0.0.0.0:8000 app.server:app
 4. `docker compose` 文件经 Compose v2.32.4 `config` 校验通过；Dockerfile 健康检查
    单行命令与容器同款 gunicorn 启动命令均已在本机 Python 3.11 + Flask 3.0.3 实测运行。
 
+### 长谱超时修复轮（2026-12-05，本环境实际执行）
+
+复现：64 音谱面（旋律/伴奏各 32 拍、每拍一个 1弦0品 E4 一拍音）下，旧求解器
+单规则 >25 s 不返回（`timeout` 杀掉），经 `/api/solve`（旧实现还会重复求解）
+必然拖过 gunicorn `--timeout 30`。修复后实测：
+
+1. `python3 -m unittest tests.test_engine`：**28/28 通过**（原 23 项 + 新增
+   `LongScoreRegressionTests` 5 项：32 拍重复撞弦两规则精确代价/同价音位/复核、
+   末拍两个 6弦0品 E2 快速无解且原谱可用、长音多次后拨只按最早一次缩短、
+   非最低弦原位置的 tie 下标顺序、Flask 路由长谱与无解 200）。
+2. 新旧求解器 differential：**3026 次规则求解**（1500 组随机谱 + 同质多对撞弦
+   k=1..6 两种 id 序 + 多次后拨谱）的 `feasible / 两项代价 / 每个音的弦品时值 /
+   verified_clean` 与旧实现**逐项完全一致**，证明同价音位选择顺序未变。
+3. 大规模 fuzz：300 组 64 音随机谱两规则合计 1.38 s（单解最慢 65 ms）；
+   另 2000 组七种形态（random/homog/dense-long/packed1/gappy/low-e/last-e2）
+   `solve_both_rules` 全部通过、可行解均二次分析确认每个音响满，最慢一次
+   两规则合计 1.49 s；过程中发现的两个稠密同构慢例（旧算法 23 s / 9.7 s）
+   在新算法下分别为 2.5 ms / 35 ms。
+4. 以容器同款命令 `python3 -m gunicorn --bind 127.0.0.1:8000 --workers 2
+   --timeout 30 app.server:app`（Python 3.11 + Flask 3.0.3 + gunicorn 23.0.0，
+   与 Dockerfile CMD 仅解释器启动方式不同）启动服务：
+   - `scripts/verify_demo.py`：**33/33 通过**；
+   - 新增 `scripts/verify_long_score.py`：**29/29 通过**，长谱两次
+     `/api/solve` 实测 7–10 ms（客户端超时设 30 s、断言 <28 s），
+     末拍无解 4–5 ms，长音场景规则 A 代价 (0,9)、A1 12→3，规则 B (1,0)、
+     A1→2弦5品；
+   - `scripts/browser_smoke.mjs`（jsdom 24 + mock Web Audio，真实服务）：
+     **25/25 通过**；
+   - 新增 `scripts/browser_long_smoke.mjs`：**18/18 通过**，覆盖两个新长谱
+     按钮、32/0 代价卡片、`verified_clean=true` 状态、修后第 1 拍双 E4
+     合成频率（329.63 Hz × 双振荡器）、切回原谱第 1 拍 A1 撞弦提示、
+     规则 A 再修、末拍无解原因与原谱第 32 拍 E2（82.41 Hz）试听。
+5. `docker-compose.yml` 再次经 Compose v2.32.4 `config` 校验 rc=0
+   （服务/端口/健康检查/构建上下文解析正常）；gunicorn 全程日志无
+   traceback、无 worker 超时。
+
 ## 已知限制 / 待补
 
 - 当前执行沙箱**没有 Docker 守护进程与 docker CLI**（无 `/var/run/docker.sock`、
-  无 root），因此未能在此环境实际 `docker compose up --build`；compose/Dockerfile
-  已做静态校验且应用以容器内同款 gunicorn 命令在本地验证。请在有 Docker 的机器上执行
-  上述 compose 命令做最终冒烟（预期 http://localhost:8000 可打开）。
+  无 root、无 podman/containerd），因此未能在此环境实际 `docker compose up --build`；
+  本轮已用 Compose v2.32.4 客户端做 `config` 校验，并以 Dockerfile 中完全相同的
+  gunicorn 参数（2 workers、`--timeout 30`、`app.server:app`）在本机
+  Python 3.11 + 锁定依赖版本下跑通全部 HTTP/浏览器核验。请在有 Docker 的机器上执行
+  `docker compose up --build` 做最终冒烟（预期 http://localhost:8000 可打开，
+  点「载入长谱：32拍重复撞弦」→「按所选规则修谱」应在毫秒级出 32/0 结果）。
 - 本环境无真实图形浏览器；Web Audio 合成链路用 jsdom + AudioContext mock 验证了
   调用参数与音高频率，音色为主观听感，建议老师在浏览器中点拍试听确认。
 - 求解器面向本题规模（≤32 拍、双单音声部、≤64 音）做了精确搜索与剪枝；

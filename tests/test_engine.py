@@ -398,5 +398,186 @@ class FlaskRouteTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
 
 
+class LongScoreRegressionTests(unittest.TestCase):
+    """本轮修复的长谱回归：32 拍重复撞弦、长音多次后拨按最早截断、
+    末拍换两个 6 弦 0 品低音 E 必须快速判无解。"""
+
+    @staticmethod
+    def _fill_32(low_e_last_beat=False, order="voice"):
+        notes = []
+        melody = [{"id": f"M{i}", "voice": "melody",
+                   "string": 6 if (low_e_last_beat and i == 32) else 1,
+                   "fret": 0, "start": i, "duration": 1} for i in range(1, 33)]
+        accomp = [{"id": f"A{i}", "voice": "accomp",
+                    "string": 6 if (low_e_last_beat and i == 32) else 1,
+                    "fret": 0, "start": i, "duration": 1} for i in range(1, 33)]
+        if order == "voice":       # 与前端 collectPayload 一致：旋律表后伴奏表
+            notes = melody + accomp
+        else:                      # 交错录入顺序
+            for i in range(32):
+                notes += [melody[i], accomp[i]]
+        return {"bpm": 100, "notes": notes}
+
+    def test_32_beat_repeated_collision_both_rules_exact_and_fast(self):
+        for order in ("voice", "interleave"):
+            with self.subTest(order=order):
+                payload = self._fill_32(order=order)
+                score = engine.parse_score(payload)
+
+                # 修前：每拍 M_i/A_i 同弦同拍撞弦，伴奏全部未响，拍上只有旋律
+                a0 = engine.analyze_score(score)
+                self.assertEqual(a0["summary"]["silenced"], 32)
+                self.assertEqual(a0["summary"]["ok"], 32)
+                for i in range(1, 33):
+                    self.assertEqual(a0["beats"][i - 1]["active_ids"], [f"M{i}"])
+                    self.assertEqual(a0["note_analysis"][f"A{i}"]["status"],
+                                     engine.STATUS_SILENCED)
+
+                t0 = time.perf_counter()
+                both = engine.solve_both_rules(score)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 5.0, f"两规则求解耗时 {elapsed:.2f}s 超过 5s")
+
+                for rule in (engine.RULE_STRINGS, engine.RULE_BEATS):
+                    res = both[rule]
+                    self.assertTrue(res["feasible"], res.get("reason"))
+                    self.assertTrue(res["verified_clean"])
+                    # 32 对互不相连的同拍撞弦，每对至少 1 个音离开 1 弦 -> c1≥32
+                    self.assertEqual(res["costs"]["changed_strings"], 32)
+                    self.assertEqual(res["costs"]["lost_beats"], 0)
+                    rep = {n["id"]: n for n in res["notes"]}
+                    # 同价沿用原音位选择顺序：A_i（sorted id 中更靠前）保留原
+                    # 1弦0品；M_i 取等价音位中弦号最小的改弦候选 2弦5品
+                    for i in range(1, 33):
+                        self.assertEqual((rep[f"A{i}"]["string"], rep[f"A{i}"]["fret"]),
+                                         (1, 0))
+                        self.assertEqual(rep[f"A{i}"]["duration"], 1)
+                        self.assertEqual((rep[f"M{i}"]["string"], rep[f"M{i}"]["fret"]),
+                                         (2, 5))
+                        self.assertEqual(rep[f"M{i}"]["midi"], 64)  # E4 音高不变
+                        self.assertEqual(rep[f"M{i}"]["start"], i)
+                    # 引擎复核：每个音都响满新时值；每拍两个音都在响
+                    ana = res["analysis"]
+                    self.assertEqual(ana["summary"]["truncated"], 0)
+                    self.assertEqual(ana["summary"]["silenced"], 0)
+                    for i in range(1, 33):
+                        ra = ana["note_analysis"][f"M{i}"]
+                        self.assertEqual(ra["status"], engine.STATUS_OK)
+                        self.assertEqual(ra["effective_duration"], 1)
+                        self.assertEqual(set(ana["beats"][i - 1]["active_ids"]),
+                                         {f"M{i}", f"A{i}"})
+
+    def test_last_beat_two_low_e_fast_unsat_original_still_audible(self):
+        payload = self._fill_32(low_e_last_beat=True)
+        score = engine.parse_score(payload)
+        t0 = time.perf_counter()
+        both = engine.solve_both_rules(score)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 5.0, f"无解判定耗时 {elapsed:.2f}s")
+        for rule in (engine.RULE_STRINGS, engine.RULE_BEATS):
+            res = both[rule]
+            self.assertFalse(res["feasible"])
+            self.assertIsNone(res["costs"]["changed_strings"])
+            self.assertIn("第32拍", res["reason"])
+            self.assertIn("6 弦", res["reason"])
+            self.assertIn("放宽限制", res["reason"])
+        # 原谱分析与试听数据完全不受无解影响：第32拍仍只响 M32，A32 撞弦未响
+        a0 = engine.analyze_score(score)
+        self.assertEqual(a0["note_analysis"]["A32"]["status"], engine.STATUS_SILENCED)
+        self.assertEqual(a0["note_analysis"]["M32"]["status"], engine.STATUS_OK)
+        self.assertEqual(a0["beats"][31]["active_ids"], ["M32"])
+        self.assertEqual(a0["summary"]["silenced"], 32)
+
+    def test_long_note_multiple_later_plucks_uses_earliest_only(self):
+        # A1 为 1弦空弦 E4 长音（第1拍起 12 拍）；M1 第4拍（坐标3）、
+        # M2 第8拍（坐标7）先后在同弦后拨。最早一次 t=3 把 A1 截到 3 拍，
+        # 所需缩短量 = 12-3 = 9（不是两次之和 14；max(kill 9, kill 5)）。
+        payload = {"bpm": 100, "notes": [
+            {"id": "A1", "voice": "accomp", "string": 1, "fret": 0, "start": 1, "duration": 12},
+            {"id": "M1", "voice": "melody", "string": 1, "fret": 2, "start": 4, "duration": 1},
+            {"id": "M2", "voice": "melody", "string": 1, "fret": 5, "start": 8, "duration": 1},
+        ]}
+        score = engine.parse_score(payload)
+        a0 = engine.analyze_score(score)
+        ra0 = a0["note_analysis"]["A1"]
+        self.assertEqual(ra0["status"], engine.STATUS_TRUNCATED)
+        self.assertEqual(ra0["effective_duration"], 3)
+        self.assertEqual(ra0["truncated_by"], "M1")
+
+        res_a = engine.solve_score(score, engine.RULE_STRINGS)
+        self.assertTrue(res_a["feasible"], res_a.get("reason"))
+        self.assertEqual(res_a["costs"]["changed_strings"], 0)
+        self.assertEqual(res_a["costs"]["lost_beats"], 9)
+        a1 = next(n for n in res_a["notes"] if n["id"] == "A1")
+        self.assertEqual((a1["string"], a1["fret"]), (1, 0))
+        self.assertEqual(a1["duration"], 3)  # 只按最早一次缩短 9 拍
+        self.assertTrue(res_a["verified_clean"])
+        self.assertEqual(res_a["analysis"]["note_analysis"]["A1"]["effective_duration"], 3)
+
+        res_b = engine.solve_score(score, engine.RULE_BEATS)
+        self.assertTrue(res_b["feasible"], res_b.get("reason"))
+        self.assertEqual(res_b["costs"]["lost_beats"], 0)
+        self.assertEqual(res_b["costs"]["changed_strings"], 1)
+        rep = {n["id"]: n for n in res_b["notes"]}
+        # 同价 tie 顺序：唯一改弦的 A1 取 E4 的下一个等价音位 2弦5品
+        self.assertEqual((rep["A1"]["string"], rep["A1"]["fret"], rep["A1"]["duration"]),
+                         (2, 5, 12))
+        self.assertTrue(res_b["verified_clean"])
+        self.assertEqual(set(res_b["analysis"]["beats"][3]["active_ids"]), {"A1", "M1"})
+        self.assertEqual(set(res_b["analysis"]["beats"][7]["active_ids"]), {"A1", "M2"})
+
+    def test_tie_break_uses_domain_index_order_when_original_string_not_lowest(self):
+        # A1/M1 同为 A4（midi69），原位置在 2弦10品；等价音位按弦号升序为
+        # [1弦5品(index0, 改弦), 2弦10品(index1, 原弦)]。旧 tie 元组按
+        # sorted(id) 的候选 index 取最小 -> A1 移到 1弦5品、M1 保留原位置。
+        payload = {"notes": [
+            {"id": "M1", "voice": "melody", "string": 2, "fret": 10, "start": 1, "duration": 1},
+            {"id": "A1", "voice": "accomp", "string": 2, "fret": 10, "start": 1, "duration": 1},
+        ]}
+        score = engine.parse_score(payload)
+        for rule in (engine.RULE_STRINGS, engine.RULE_BEATS):
+            res = engine.solve_score(score, rule)
+            self.assertTrue(res["feasible"], res.get("reason"))
+            self.assertEqual(res["costs"]["changed_strings"], 1)
+            rep = {n["id"]: (n["string"], n["fret"]) for n in res["notes"]}
+            self.assertEqual(rep["A1"], (1, 5))
+            self.assertEqual(rep["M1"], (2, 10))
+            self.assertTrue(res["verified_clean"])
+
+    def test_long_score_routes(self):
+        client = create_app().test_client()
+        payload = self._fill_32()
+        t0 = time.perf_counter()
+        r = client.post("/api/solve", json={**payload, "rule": "beats"})
+        dt = time.perf_counter() - t0
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertTrue(data["ok"])
+        self.assertLess(dt, 10.0)
+        sel = data["selected"]
+        self.assertTrue(sel["feasible"])
+        self.assertTrue(sel["verified_clean"])
+        self.assertEqual(sel["costs"]["changed_strings"], 32)
+        self.assertEqual(sel["costs"]["lost_beats"], 0)
+        # 回包仍附带两条规则代价对照，且格式不变
+        self.assertEqual(set(data["comparison"].keys()),
+                         {engine.RULE_STRINGS, engine.RULE_BEATS})
+        self.assertEqual(data["comparison"]["strings"]["costs"]["changed_strings"], 32)
+        self.assertIn("notes", sel)
+        self.assertIn("analysis", sel)
+        self.assertIn("edges", sel)
+
+        bad = self._fill_32(low_e_last_beat=True)
+        r2 = client.post("/api/solve", json={**bad, "rule": "strings"})
+        self.assertEqual(r2.status_code, 200)  # 无解仍是 HTTP 200
+        d2 = r2.get_json()
+        self.assertTrue(d2["ok"])
+        self.assertFalse(d2["selected"]["feasible"])
+        # 无解后原谱分析端点照常
+        r3 = client.post("/api/analyze", json=bad)
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(r3.get_json()["analysis"]["summary"]["silenced"], 32)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

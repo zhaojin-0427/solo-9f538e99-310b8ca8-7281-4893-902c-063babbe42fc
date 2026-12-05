@@ -42,6 +42,24 @@ const DEMO_UNSAT = {
   ],
 };
 
+/* 长谱回归场景：旋律、伴奏各填满 32 拍，每拍一个 1 弦 0 品 E4、时值 1 拍。
+   修前每拍 M_i/A_i 同弦同拍撞弦（伴奏全部未响）；修谱须在服务时限内对
+   两条规则各自给出精确最优解（各对至少改 1 个音 -> 改弦 32、少响 0 拍，
+   同价按原音位顺序把 32 个旋律音移到 2 弦 5 品）。 */
+function buildLongCollisionScore(lastBeatLowE = false) {
+  const notes = [];
+  for (let i = 1; i <= 32; i += 1) {
+    const lowE = lastBeatLowE && i === 32;
+    const string = lowE ? 6 : 1;
+    const fret = 0;
+    notes.push({ id: `M${i}`, voice: 'melody', string, fret, start: i, duration: 1 });
+    notes.push({ id: `A${i}`, voice: 'accomp', string, fret, start: i, duration: 1 });
+  }
+  return { bpm: 100, notes };
+}
+const LONG_COLLISION_SCORE = buildLongCollisionScore(false);
+const LONG_LAST_UNSAT_SCORE = buildLongCollisionScore(true);
+
 /* ============================ 全局状态 ============================ */
 
 const editor = { melody: [], accomp: [] };
@@ -480,6 +498,17 @@ function renderRepairResponse(data) {
     return;
   }
 
+  // 硬性门槛：必须经同一分析引擎复核，确认每个音都响满修后时值，
+  // 才展示新谱与两条规则的代价；否则只报错误并保留原谱视图。
+  if (sel.verified_clean !== true) {
+    statusEl.className = 'alert alert-error';
+    statusEl.hidden = false;
+    statusEl.textContent = '⚠️ 修谱结果未通过引擎逐音复核（仍有音被截短或撞弦未响），'
+      + '本次不展示新谱；原谱分析与试听不受影响，请重试或调整录入。';
+    box.innerHTML = '';
+    return;
+  }
+
   const c = sel.costs;
   statusEl.className = 'alert alert-ok';
   statusEl.hidden = false;
@@ -555,7 +584,7 @@ async function runSolve() {
     AudioEngine.stopAll();  // 开始修谱先停旧声
     const data = await postJSON('/api/solve', payload);
     renderRepairResponse(data);
-    if (data.selected.feasible) {
+    if (data.selected.feasible && data.selected.verified_clean === true) {
       newView = { score: data.selected.notes, analysis: data.selected.analysis };
       scope = 'new';
       $$('.scope-btn').forEach((b) => b.classList.toggle('active', b.dataset.scope === 'new'));
@@ -607,6 +636,15 @@ function bindUI() {
     $('#solveStatus').hidden = true;
     await runAnalyze({ silent: true });
   });
+  const loadPresetScore = async (score) => {
+    loadScoreIntoEditor(score);
+    newView = null;
+    $('#repairResult').innerHTML = '';
+    $('#solveStatus').hidden = true;
+    await runAnalyze({ silent: true });
+  };
+  $('#loadLongBtn').addEventListener('click', () => loadPresetScore(LONG_COLLISION_SCORE));
+  $('#loadLongUnsatBtn').addEventListener('click', () => loadPresetScore(LONG_LAST_UNSAT_SCORE));
   $('#clearBtn').addEventListener('click', () => {
     editor.melody = []; editor.accomp = [];
     renderEntryTables();

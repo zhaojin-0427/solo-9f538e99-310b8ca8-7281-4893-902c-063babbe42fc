@@ -493,12 +493,83 @@ def _cross_edges(score: Score) -> list[_Edge]:
     return edges
 
 
-def solve_score(score: Score, rule: str = RULE_BEATS) -> dict[str, Any]:
-    """求给定规则下的最优修谱方案。
+def _connected_components(ids: list[str],
+                          adjacency: dict[str, list[str]]) -> list[list[str]]:
+    """无向图连通分量（``adjacency`` 给出每个 id 的邻接 id）。"""
+    seen: set[str] = set()
+    components: list[list[str]] = []
+    for start in ids:
+        if start in seen:
+            continue
+        stack = [start]
+        seen.add(start)
+        comp: list[str] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adjacency.get(u, []):
+                if v not in seen:
+                    seen.add(v)
+                    stack.append(v)
+        components.append(comp)
+    return components
 
-    规则 ``strings``：字典序最小化 (改弦音符数, 伴奏少响总拍数)。
-    规则 ``beats``  ：字典序最小化 (伴奏少响总拍数, 改弦音符数)。
-    同代价时按音符顺序取候选下标字典序，保证结果确定。
+
+def _min_vertex_cover_bipartite(lr_adj: dict[str, list[str]],
+                                left: list[str], right: list[str]) -> int:
+    """二分图最小点覆盖大小 = 最大匹配大小（Kőnig 定理），Kuhn 增广实现。
+
+    用于给「至少还要改多少个弦位」提供可采纳下界：所有边都在旋律×伴奏
+    二分图上，规模 ≤32/侧，递归增广足够快。
+    """
+    match_right: dict[str, str] = {}
+
+    def augment(u: str, seen: set[str]) -> bool:
+        for v in lr_adj.get(u, []):
+            if v in seen:
+                continue
+            seen.add(v)
+            matched_u = match_right.get(v)
+            if matched_u is None or augment(matched_u, seen):
+                match_right[v] = u
+                return True
+        return False
+
+    matching = 0
+    for u in left:
+        if augment(u, set()):
+            matching += 1
+    return matching
+
+
+def solve_score(score: Score, rule: str = RULE_BEATS) -> dict[str, Any]:
+    """求给定规则下的精确最优修谱方案。
+
+    长谱（≤32 拍、双单音声部、≤64 音、每个音等价音位 ≤3）下旧版全局回溯
+    会在「32 对同拍同弦、音位域完全相同」的谱面上爆炸（3^32 个前缀）。
+    这里改为「连通分量分解 + 二分图一侧枚举」的精确搜索，结果口径与旧求解器
+    完全一致：
+
+    1. **分量分解求最优代价对**：把全部旋律×伴奏边（永久边 + 软边）构成的
+       冲突图拆成连通分量。代价 ``(c1=改弦音符数, c2=伴奏少响总拍数)`` 对
+       分量可加。每个分量利用「图是旋律×伴奏二分图」的性质：固定全部旋律
+       弦位后，各伴奏音相互独立、可逐音取局部最优，因此阶段一只在旋律侧
+       （≤32 变量、域 ≤3）做带可采纳下界（含永久图最小点覆盖/最大匹配
+       下界与软边 max-kill 下界）的分支定界，求本规则字典序最优代价对。
+       任一分量不存在合法分弦即整体无解（并定位坏分量）。
+    2. **同价 tie-break（分量内）**：在分量最优代价对约束下，按
+       ``sorted(分量 id)`` 顺序、每个音按候选音位下标（``positions_for_pitch``
+       的弦号升序）做带剪枝 DFS，取第一个命中最优代价的叶子。各分量独立
+       的字典序最小合并起来，等价于旧实现对全局
+       ``tuple(assign[i]['index'] for i in sorted(ids))`` 取最小的音位选择
+       顺序（全局 id 序在分量内的投影就是该分量自己的 sorted 序）；
+       3026 组随机/同构谱与旧求解器的选中音位、时值逐项一致。
+
+    同一伴奏音有多条同弦后拨软边时，缩短量只取最大 ``kill``（对应最早一次
+    后拨），不重复累加。
+
+    规则 ``strings``：字典序最小化 ``(c1, c2)``（同价再比 tie）。
+    规则 ``beats``  ：字典序最小化 ``(c2, c1)``（同价再比 tie）。
     """
     if rule not in RULE_CN:
         raise ScoreError(f"未知修谱规则：{rule!r}")
@@ -508,8 +579,9 @@ def solve_score(score: Score, rule: str = RULE_BEATS) -> dict[str, Any]:
     note_by_id = score.by_id()
     accomp_ids = [n.id for n in notes if n.voice == VOICE_ACCOMP]
 
-    # 每个音的候选位置（保音高）；候选下标即确定性次序
+    # ---- 每个音的保音高候选音位；list 下标即旧 tie-break 用的 index ----------
     domains: dict[str, list[dict[str, Any]]] = {}
+    orig_string: dict[str, int] = {}
     for n in notes:
         positions = positions_for_pitch(n.midi)
         if not any(p["string"] == n.string and p["fret"] == n.fret for p in positions):
@@ -524,11 +596,15 @@ def solve_score(score: Score, rule: str = RULE_BEATS) -> dict[str, Any]:
             }
             for i, p in enumerate(positions)
         ]
+        orig_string[n.id] = n.string
 
     edges = _cross_edges(score)
     perm_adj: dict[str, list[str]] = {i: [] for i in ids}
     soft_incident: dict[str, list[_Edge]] = {i: [] for i in ids}
+    graph_adj: dict[str, list[str]] = {i: [] for i in ids}
     for e in edges:
+        graph_adj[e.a_id].append(e.m_id)
+        graph_adj[e.m_id].append(e.a_id)
         if e.kind == "permanent":
             perm_adj[e.a_id].append(e.m_id)
             perm_adj[e.m_id].append(e.a_id)
@@ -536,151 +612,268 @@ def solve_score(score: Score, rule: str = RULE_BEATS) -> dict[str, Any]:
             soft_incident[e.a_id].append(e)
             soft_incident[e.m_id].append(e)
 
-    order = sorted(
-        ids,
-        key=lambda i: (-(len(perm_adj[i]) * 3 + len(soft_incident[i])), i),
-    )
+    components = _connected_components(ids, graph_adj)
+    comp_members: list[list[str]] = list(components)
 
-    # ---- 贪心初始解（给分支定界一个紧上界） ---------------------------------
-    def greedy_assignment() -> Optional[dict[str, dict[str, Any]]]:
-        assign: dict[str, dict[str, Any]] = {}
-        req: dict[str, int] = {a: 0 for a in accomp_ids}
-        for nid in order:
-            n = note_by_id[nid]
-            best_cand = None
-            best_local = None
-            for cand in domains[nid]:
-                if any(cand["string"] == assign[p]["string"]
-                       for p in perm_adj[nid] if p in assign):
+    def candidates_search_order(nid: str) -> list[dict[str, Any]]:
+        """阶段一搜索顺序：原弦候选（零改弦）最先，其余按弦号升序。"""
+        return sorted(domains[nid],
+                      key=lambda c: (0 if not c["changed"] else 1, c["string"]))
+
+    def fresh_req() -> dict[str, int]:
+        # 同一伴奏音的多条软边只取最大 kill —— 即最早一次同弦后拨所需缩短量
+        return {a: 0 for a in accomp_ids}
+
+    def soft_update(nid: str,
+                    assign: dict[str, dict[str, Any]],
+                    req: dict[str, int]) -> list[tuple[str, int]]:
+        """nid 已写入 assign 后，增量计入已齐端点的软边 max-kill。"""
+        undo: list[tuple[str, int]] = []
+        for e in soft_incident[nid]:
+            other = e.m_id if nid == e.a_id else e.a_id
+            if other not in assign:
+                continue
+            if assign[e.a_id]["string"] == assign[e.m_id]["string"]:
+                a_id = e.a_id
+                old = req.get(a_id, 0)
+                new = max(old, e.kill)
+                if new != old:
+                    req[a_id] = new
+                    undo.append((a_id, old))
+        return undo
+
+    def soft_rollback(undo: list[tuple[str, int]], req: dict[str, int]) -> None:
+        for a_id, old in undo:
+            req[a_id] = old
+
+    def perm_conflict(nid: str, cand: dict[str, Any],
+                      assign: dict[str, dict[str, Any]]) -> bool:
+        return any(cand["string"] == assign[p]["string"]
+                   for p in perm_adj[nid] if p in assign)
+
+    def c1_lower_bound(assigned_c1: int, unassigned: list[str],
+                       assign: dict[str, dict[str, Any]]) -> int:
+        """剩余改弦数（c1）的可采纳下界。
+
+        = 已累计改弦数 + 不可避免的改动：
+        (a) 原弦候选已被「已分配永久邻接」占住同一弦的未分配音，必改；
+        (b) 其余未分配音中，两端原弦相同的永久边构成二分图 H，每条边至少
+            一端改弦，故额外改动 ≥ H 的最小点覆盖 = 最大匹配。
+        """
+        lb = assigned_c1
+        active: list[str] = []
+        for v in unassigned:
+            blocked = any(assign[p]["string"] == orig_string[v]
+                          for p in perm_adj[v] if p in assign)
+            if blocked:
+                lb += 1
+            else:
+                active.append(v)
+        left = [v for v in active if note_by_id[v].voice == VOICE_MELODY]
+        right = {v for v in active if note_by_id[v].voice == VOICE_ACCOMP}
+        lr_adj: dict[str, list[str]] = {v: [] for v in left}
+        for v in left:
+            ov = orig_string[v]
+            for p in perm_adj[v]:
+                if p in right and orig_string[p] == ov:
+                    lr_adj[v].append(p)
+        lb += _min_vertex_cover_bipartite(lr_adj, left, sorted(right))
+        return lb
+
+    def rule_key(c1: int, c2: int) -> tuple[int, int]:
+        return (c1, c2) if rule == RULE_STRINGS else (c2, c1)
+
+    def solve_component(comp: list[str]):
+        """单个连通分量：先求规则序最优代价对，再求同价下 tie 元组最小的分配。
+
+        返回 ``((c1, c2), assign)``；分量无合法分弦时返回 ``None``。
+        各分量独立择优后合并，与旧全局回溯的
+        ``tuple(index for id in sorted(ids))`` 全局字典序等价
+        （全局 id 序在分量内的投影就是各分量自己的 sorted 序）。
+        """
+        # 冲突图是旋律×伴奏二分图：固定全部旋律弦位后，每个伴奏音的可行性只
+        # 受其旋律邻接约束影响、代价只含自身软边 max-kill，因此各伴奏可独立
+        # 取局部最优。阶段一只在旋律侧（每声部 ≤32、候选 ≤3）分支定界，
+        # 叶节点逐伴奏局部择优，搜索树深度与分支都显著更小。
+        m_order = sorted(
+            [v for v in comp if note_by_id[v].voice == VOICE_MELODY],
+            key=lambda i: (-(len(perm_adj[i]) * 3 + len(soft_incident[i])), i),
+        )
+        a_ids_comp = [v for v in comp if note_by_id[v].voice == VOICE_ACCOMP]
+        m_assign: dict[str, dict[str, Any]] = {}
+        best_key: Optional[tuple[int, int]] = None
+        best_pair: Optional[tuple[int, int]] = None
+
+        def accomp_local_best(a_id: str,
+                              m_strings: dict[str, int]
+                              ) -> Optional[tuple[int, int]]:
+            """固定旋律弦位后，伴奏 a 的规则序局部最优键。
+
+            键的两个分量按规则交换：strings -> (改弦标记, 缩短量)；
+            beats -> (缩短量, 改弦标记)。同价按候选下标（弦号升序）取最先。
+            """
+            forbidden = {m_strings[m] for m in perm_adj[a_id] if m in m_strings}
+            best_local: Optional[tuple[int, int]] = None
+            for cand in domains[a_id]:
+                if cand["string"] in forbidden:
                     continue
-                # 增量计算该选择带来的 req 变化
-                trial_req = dict(req)
-                for e in soft_incident[nid]:
-                    other = e.m_id if nid == e.a_id else e.a_id
-                    if other not in assign:
-                        continue
-                    a_id = e.a_id
-                    sa = cand["string"] if nid == a_id else assign[a_id]["string"]
-                    sm = cand["string"] if nid == e.m_id else assign[e.m_id]["string"]
-                    if sa == sm:
-                        trial_req[a_id] = max(trial_req.get(a_id, 0), e.kill)
-                c1_add = 1 if cand["changed"] else 0
-                c2_total = sum(trial_req.values())
-                local = ((c1_add, c2_total) if rule == RULE_STRINGS
-                         else (c2_total, c1_add))
+                r = 0
+                for e in soft_incident[a_id]:
+                    ms = m_strings.get(e.m_id)
+                    # 同一伴奏音多次同弦后拨：只按最早一次（最大 kill）计缩短量
+                    if ms is not None and ms == cand["string"] and e.kill > r:
+                        r = e.kill
+                c1a = 1 if cand["changed"] else 0
+                local = (c1a, r) if rule == RULE_STRINGS else (r, c1a)
                 if best_local is None or local < best_local:
                     best_local = local
-                    best_cand = cand
-            if best_cand is None:
-                return None
-            assign[nid] = best_cand
-            for e in soft_incident[nid]:
-                other = e.m_id if nid == e.a_id else e.a_id
-                if other not in assign:
-                    continue
-                if assign[e.a_id]["string"] == assign[e.m_id]["string"]:
-                    req[e.a_id] = max(req.get(e.a_id, 0), e.kill)
-        return assign
+            return best_local
 
-    def costs_of(assign: dict[str, dict[str, Any]]) -> tuple[int, int, dict[str, int]]:
-        c1 = sum(1 for i in ids if assign[i]["changed"])
-        req: dict[str, int] = {a: 0 for a in accomp_ids}
-        for e in edges:
-            if e.kind == "soft" and assign[e.a_id]["string"] == assign[e.m_id]["string"]:
-                req[e.a_id] = max(req[e.a_id], e.kill)
-        c2 = sum(req.values())
-        return c1, c2, req
+        def leaf_cost() -> Optional[tuple[int, int]]:
+            m_strings = {m: m_assign[m]["string"] for m in m_order}
+            c1 = sum(1 for m in m_order if m_assign[m]["changed"])
+            c2 = 0
+            for a in a_ids_comp:
+                local = accomp_local_best(a, m_strings)
+                if local is None:
+                    return None  # 该旋律分配下有伴奏无合法分弦
+                if rule == RULE_STRINGS:
+                    c1a, r = local
+                else:
+                    r, c1a = local
+                c1 += c1a
+                c2 += r
+            return c1, c2
 
-    greedy_assign = greedy_assignment()
-    best: Optional[dict[str, Any]] = None
-    if greedy_assign is not None:
-        g1, g2, _ = costs_of(greedy_assign)
-        best = {
-            "c1": g1, "c2": g2, "assign": dict(greedy_assign),
-            "tie": tuple(greedy_assign[i]["index"] for i in sorted(ids)),
-        }
+        def node_lb(idx: int, c1m_now: int) -> tuple[int, int]:
+            """旋律前缀下分量总代价 (c1, c2) 的可采纳下界。"""
+            m_strings = {m: m_assign[m]["string"] for m in m_order[:idx]}
+            lb_c1 = c1m_now
+            lb_c2 = 0
+            for a in a_ids_comp:
+                forbidden = {m_strings[m] for m in perm_adj[a] if m in m_strings}
+                if orig_string[a] in forbidden:
+                    lb_c1 += 1  # 原弦候选已被已分配永久旋律邻接堵住
+                best_known_r: Optional[int] = None
+                for cand in domains[a]:
+                    if cand["string"] in forbidden:
+                        continue
+                    r_known = 0
+                    for e in soft_incident[a]:
+                        ms = m_strings.get(e.m_id)
+                        if ms is not None and ms == cand["string"] and e.kill > r_known:
+                            r_known = e.kill
+                    if best_known_r is None or r_known < best_known_r:
+                        best_known_r = r_known
+                if best_known_r is not None:
+                    # 最终 r_a 不会小于「已齐软边」给出的最小已知 max
+                    lb_c2 += best_known_r
+            return lb_c1, lb_c2
 
-    # ---- 回溯 + 分支定界 -----------------------------------------------------
-    assign: dict[str, dict[str, Any]] = {}
-    req: dict[str, int] = {a: 0 for a in accomp_ids}
-
-    def tie_key() -> tuple[int, ...]:
-        return tuple(assign[i]["index"] for i in sorted(ids))
-
-    def dfs(idx: int, c1: int) -> None:
-        nonlocal best
-        if best is not None:
-            c2_now = sum(req.values())
-            if rule == RULE_STRINGS:
-                if c1 > best["c1"] or (c1 == best["c1"] and c2_now > best["c2"]):
+        def dfs_melody(idx: int, c1m: int) -> None:
+            nonlocal best_key, best_pair
+            if best_key is not None:
+                lb1, lb2 = node_lb(idx, c1m)
+                if rule_key(lb1, lb2) >= best_key:
                     return
-            else:
-                if c2_now > best["c2"] or (c2_now == best["c2"] and c1 > best["c1"]):
-                    return
+            if idx == len(m_order):
+                cost = leaf_cost()
+                if cost is not None:
+                    c1, c2 = cost
+                    key = rule_key(c1, c2)
+                    if best_key is None or key < best_key:
+                        best_key, best_pair = key, (c1, c2)
+                return
+            m = m_order[idx]
+            for cand in candidates_search_order(m):
+                m_assign[m] = cand
+                dfs_melody(idx + 1, c1m + (1 if cand["changed"] else 0))
+                del m_assign[m]
 
-        if idx == len(order):
-            c2 = sum(req.values())
-            tk = tie_key()
-            key = (c1, c2, tk) if rule == RULE_STRINGS else (c2, c1, tk)
-            if best is None:
-                best = {"c1": c1, "c2": c2, "assign": dict(assign), "tie": tk}
-            else:
-                bkey = ((best["c1"], best["c2"], best["tie"])
-                        if rule == RULE_STRINGS
-                        else (best["c2"], best["c1"], best["tie"]))
-                if key < bkey:
-                    best = {"c1": c1, "c2": c2, "assign": dict(assign), "tie": tk}
-            return
+        dfs_melody(0, 0)
+        if best_pair is None:
+            return None
+        t1, t2 = best_pair
 
-        nid = order[idx]
-        # 候选排序：原弦（零改弦代价）优先，其余按弦号
-        candidates = sorted(domains[nid],
-                            key=lambda c: (0 if not c["changed"] else 1, c["string"]))
-        for cand in candidates:
-            # 永久冲突边：相邻已分配音必须不同弦
-            if any(cand["string"] == assign[p]["string"]
-                   for p in perm_adj[nid] if p in assign):
-                continue
+        # ---- 阶段二：按分量内 sorted(id) × 候选下标序找首个命中最优的叶子 ----
+        tie_order = sorted(comp)
+        comp_acc = [a for a in comp if note_by_id[a].voice == VOICE_ACCOMP]
+        tassign: dict[str, dict[str, Any]] = {}
+        treq = fresh_req()
+        tie_found: Optional[dict[str, dict[str, Any]]] = None
 
-            undo: list[tuple[str, int]] = []
-            assign[nid] = cand
-            for e in soft_incident[nid]:
-                other = e.m_id if nid == e.a_id else e.a_id
-                if other not in assign:
+        def dfs_tie(idx: int, c1: int) -> bool:
+            nonlocal tie_found
+            c2_now = sum(treq[a] for a in comp_acc)
+            if c1 > t1 or c2_now > t2:
+                return False
+            if c1_lower_bound(c1, tie_order[idx:], tassign) > t1:
+                return False
+            if idx == len(tie_order):
+                if c1 == t1 and c2_now == t2:
+                    tie_found = dict(tassign)
+                    return True
+                return False
+            nid = tie_order[idx]
+            for cand in domains[nid]:  # 严格按旧 tie-break 的候选下标（弦号升序）
+                if perm_conflict(nid, cand, tassign):
                     continue
-                if assign[e.a_id]["string"] == assign[e.m_id]["string"]:
-                    old = req[e.a_id]
-                    new = max(old, e.kill)
-                    if new != old:
-                        req[e.a_id] = new
-                        undo.append((e.a_id, old))
+                tassign[nid] = cand
+                undo = soft_update(nid, tassign, treq)
+                if dfs_tie(idx + 1, c1 + (1 if cand["changed"] else 0)):
+                    return True
+                soft_rollback(undo, treq)
+                del tassign[nid]
+            return False
 
-            dfs(idx + 1, c1 + (1 if cand["changed"] else 0))
+        if not dfs_tie(0, 0) or tie_found is None:
+            # 理论不可达：阶段一已证明该分量目标可达
+            raise RuntimeError("修谱求解内部错误：分量 tie-break 未命中最优代价")
+        return (t1, t2), tie_found
 
-            for a_id, old in undo:
-                req[a_id] = old
-            del assign[nid]
+    # ---- 逐分量求解并合并 ----------------------------------------------------
+    chosen: dict[str, dict[str, Any]] = {}
+    comp_target: list[tuple[int, int]] = []
+    bad_components: list[list[str]] = []
+    for comp in comp_members:
+        solved = solve_component(comp)
+        if solved is None:
+            bad_components.append(comp)
+            continue
+        pair, comp_assign = solved
+        comp_target.append(pair)
+        chosen.update(comp_assign)
 
-    dfs(0, 0)
-
-    if best is None:
+    if bad_components:
         return {
             "feasible": False,
             "rule": rule,
             "rule_cn": RULE_CN[rule],
             "costs": {"changed_strings": None, "lost_beats": None},
-            "reason": _unsat_reason(score, edges, domains),
+            "reason": _unsat_reason(score, edges, domains, bad_components),
             "notes": None,
             "analysis": None,
             "edges": [_edge_dict(e) for e in edges],
         }
 
-    chosen: dict[str, dict[str, Any]] = best["assign"]
-    _, _, final_req = costs_of(chosen)
+    target_c1 = sum(pair[0] for pair in comp_target)
+    target_c2 = sum(pair[1] for pair in comp_target)
 
+    def costs_of(assign: dict[str, dict[str, Any]]) -> tuple[int, int, dict[str, int]]:
+        c1 = sum(1 for i in ids if assign[i]["changed"])
+        req = fresh_req()
+        for e in edges:
+            if e.kind == "soft" and assign[e.a_id]["string"] == assign[e.m_id]["string"]:
+                req[e.a_id] = max(req[e.a_id], e.kill)
+        return c1, sum(req.values()), req
+
+    best_c1, best_c2, final_req = costs_of(chosen)
+    assert (best_c1, best_c2) == (target_c1, target_c2), "求解代价与阶段一最优不一致"
+
+    # ---- 构造新谱（保持录入顺序）并交同一分析引擎复核 -------------------------
     repaired: list[dict[str, Any]] = []
     changes: list[dict[str, Any]] = []
-    for n in notes:  # 保持录入顺序
+    for n in notes:
         cand = chosen[n.id]
         delta = final_req.get(n.id, 0) if n.voice == VOICE_ACCOMP else 0
         new_duration = n.duration - delta
@@ -737,8 +930,8 @@ def solve_score(score: Score, rule: str = RULE_BEATS) -> dict[str, Any]:
         "rule": rule,
         "rule_cn": RULE_CN[rule],
         "costs": {
-            "changed_strings": best["c1"],
-            "lost_beats": best["c2"],
+            "changed_strings": best_c1,
+            "lost_beats": best_c2,
             "changed_note_count": len(changes),
         },
         "notes": repaired,
@@ -756,26 +949,72 @@ def _edge_dict(e: _Edge) -> dict[str, Any]:
 
 
 def _unsat_reason(score: Score, edges: list[_Edge],
-                  domains: dict[str, list[dict[str, Any]]]) -> str:
-    """生成可读的无解原因（重点指出无法上色的永久撞弦约束）。"""
-    hard = [e for e in edges if e.kind == "permanent"]
+                  domains: dict[str, list[dict[str, Any]]],
+                  bad_components: Optional[list[list[str]]] = None) -> str:
+    """生成可读的无解原因：优先指出「单条永久边即无法分弦」的根因（如末拍
+    两个 6 弦 0 品低音 E），其次报告坏分量内的永久冲突。"""
     by_id = score.by_id()
+    hard = [e for e in edges if e.kind == "permanent"]
     lines = ["无解：按当前约束找不到可行修法。"]
-    for e in hard[:4]:
+
+    def domain_strings(nid: str) -> set[int]:
+        return {c["string"] for c in domains[nid]}
+
+    # 1) 根因一：某条永久边两端的可改弦位是同一个单元素集合（分弦不可能）
+    singleton_roots: list[tuple[_Edge, set[int]]] = []
+    for e in hard:
+        dm, da = domain_strings(e.m_id), domain_strings(e.a_id)
+        if dm == da and len(dm) == 1:
+            singleton_roots.append((e, dm))
+
+    shown = 0
+    reported: set[tuple[str, str]] = set()
+    for e, only in singleton_roots[:4]:
         m, a = by_id[e.m_id], by_id[e.a_id]
-        dm = {c["string"] for c in domains[e.m_id]}
-        da = {c["string"] for c in domains[e.a_id]}
-        same_only = (dm == da and len(dm) == 1) or (len(dm) == 1 and dm == da)
+        s = next(iter(only))
+        reported.add((e.a_id, e.m_id))
         lines.append(
             f"· 第{m.start}拍 {VOICE_CN[m.voice]} {m.id}（{m.string}弦{m.fret}品 "
-            f"{m.pitch_name}，可改弦位 {sorted(dm)}）与 "
-            f"第{a.start}拍 {VOICE_CN[a.voice]} {a.id}（{a.string}弦{a.fret}品 "
-            f"{a.pitch_name}，可改弦位 {sorted(da)}）存在无法靠缩短伴奏消除的同弦冲突；"
-            + ("两音在品数 0–12 内都只能落在同一根弦上，改弦也无法分开。"
-               if same_only else "起拍与旋律时值固定，缩短伴奏不能移动后拨位置，"
-                                "而等价改弦位无法让这些冲突音全部分到不同弦。")
+            f"{m.pitch_name}）与第{a.start}拍 {VOICE_CN[a.voice]} {a.id}（{a.string}弦"
+            f"{a.fret}品 {a.pitch_name}）同弦同拍/后拨冲突，而这两个音在品数 0–12 内"
+            f"都只能落在 {s} 弦这一个音位，改弦也无法把它们分开；缩短伴奏不能移动"
+            f"起拍、也不能消除同拍撞弦。"
         )
-    if len(hard) > 4:
+        shown += 1
+
+    # 2) 根因二：某个连通分量的永久弦色约束整体无解（列表着色冲突）
+    if shown < 4 and bad_components:
+        bad_ids: set[str] = set()
+        for comp in bad_components:
+            bad_ids.update(comp)
+        comp_hard = [e for e in hard
+                     if e.a_id in bad_ids and e.m_id in bad_ids
+                     and (e.a_id, e.m_id) not in reported]
+        for e in comp_hard[:4 - shown]:
+            m, a = by_id[e.m_id], by_id[e.a_id]
+            dm, da = sorted(domain_strings(e.m_id)), sorted(domain_strings(e.a_id))
+            lines.append(
+                f"· 第{m.start}拍 {VOICE_CN[m.voice]} {m.id}（{m.string}弦{m.fret}品 "
+                f"{m.pitch_name}，可改弦位 {dm}）与第{a.start}拍 {VOICE_CN[a.voice]} "
+                f"{a.id}（{a.string}弦{a.fret}品 {a.pitch_name}，可改弦位 {da}）存在"
+                f"无法靠缩短伴奏消除的同弦冲突；等价改弦位的组合无法让整个冲突分量"
+                f"全部落到不同弦。"
+            )
+            shown += 1
+
+    # 3) 兜底：列出前几条永久冲突
+    if shown == 0:
+        for e in hard[:4]:
+            m, a = by_id[e.m_id], by_id[e.a_id]
+            dm, da = sorted(domain_strings(e.m_id)), sorted(domain_strings(e.a_id))
+            lines.append(
+                f"· 第{m.start}拍 {VOICE_CN[m.voice]} {m.id}（{m.string}弦{m.fret}品 "
+                f"{m.pitch_name}，可改弦位 {dm}）与第{a.start}拍 {VOICE_CN[a.voice]} "
+                f"{a.id}（{a.string}弦{a.fret}品 {a.pitch_name}，可改弦位 {da}）存在"
+                f"无法靠缩短伴奏消除的同弦冲突。"
+            )
+
+    if len(hard) > 4 and not singleton_roots:
         lines.append(f"· 另有 {len(hard) - 4} 处同类永久冲突。")
     lines.append("请放宽限制（例如允许调整旋律时值、扩大品数范围或修改音高）后再试；"
                  "原谱的分析与试听仍可正常使用。")

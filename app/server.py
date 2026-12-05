@@ -76,8 +76,10 @@ def create_app() -> Flask:
             score_payload = {k: v for k, v in payload.items() if k != "rule"}
             score = engine.parse_score(score_payload)
 
-            selected = engine.solve_score(score, rule)
+            # 两条规则各求一次（内部已做分量分解与精确剪枝，长谱毫秒级），
+            # 所选规则直接取对应结果，避免同一规则重复求解。
             both = engine.solve_both_rules(score)
+            selected = both[rule]
             comparison = {}
             for r in (engine.RULE_STRINGS, engine.RULE_BEATS):
                 res = both[r]
