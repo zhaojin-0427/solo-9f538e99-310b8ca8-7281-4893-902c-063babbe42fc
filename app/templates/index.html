@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>六线谱截音诊断与修谱 · Flask 校谱</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="30" height="30">
+            <circle cx="16" cy="16" r="15" fill="#f5a623"/>
+            <g stroke="#2b2118" stroke-width="1.6" fill="none">
+              <path d="M7 11h18M7 16h18M7 21h18"/>
+              <path d="M11 8v16M16 8v16M21 8v16"/>
+            </g>
+            <circle cx="16" cy="16" r="2.6" fill="#2b2118"/>
+          </svg>
+        </span>
+        <div>
+          <h1>六线谱截音诊断与修谱</h1>
+          <p class="subtitle">标准定弦 · 32 拍以内 · 旋律/伴奏双单音声部 · 点拍合成试听</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <label class="bpm-box">速度
+          <input id="bpmInput" type="number" min="20" max="300" value="100" step="1" />
+          <span>BPM</span>
+        </label>
+        <button id="stopSoundBtn" class="btn btn-ghost" type="button">■ 停止声音</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap layout">
+
+    <!-- 1. 乐谱录入 -->
+    <section class="card" aria-labelledby="entryTitle">
+      <div class="card-head">
+        <h2 id="entryTitle">① 录入乐谱</h2>
+        <div class="card-tools">
+          <button class="btn btn-small" id="loadDemoBtn" type="button">载入示例：旋律截断伴奏</button>
+          <button class="btn btn-small" id="loadUnsatBtn" type="button">载入无解示例</button>
+          <button class="btn btn-small btn-ghost" id="clearBtn" type="button">清空</button>
+        </div>
+      </div>
+      <p class="hint">
+        弦号 <b>1 = 高音 E 弦（最细）</b>，6 = 低音 E 弦（最粗）；品 0–12；
+        起拍为 <b>1-based</b>（填 1 表示第 1 拍）；时值为整数拍，伴奏最短 1 拍。
+        全谱须落在 32 拍内，同一声部各音不得重叠。
+      </p>
+      <div id="formError" class="alert alert-error" hidden></div>
+
+      <div class="voice-block">
+        <div class="voice-head voice-melody">
+          <h3>旋律声部 <span class="tag">单音 · 修谱时时值不变</span></h3>
+          <button class="btn btn-small btn-add" data-voice="melody" type="button">＋ 添加旋律音</button>
+        </div>
+        <div class="table-scroll">
+          <table class="note-table" id="melodyTable">
+            <thead>
+              <tr><th style="width:42px">#</th><th style="width:150px">弦（定弦）</th>
+                  <th style="width:110px">品 (0–12)</th><th style="width:120px">起拍 (1–32)</th>
+                  <th style="width:120px">时值 (拍)</th><th style="width:90px">音高</th>
+                  <th style="width:150px">操作</th></tr>
+            </thead>
+            <tbody id="melodyRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="voice-block">
+        <div class="voice-head voice-accomp">
+          <h3>伴奏声部 <span class="tag">单音 · 可缩短至 ≥1 拍</span></h3>
+          <button class="btn btn-small btn-add" data-voice="accomp" type="button">＋ 添加伴奏音</button>
+        </div>
+        <div class="table-scroll">
+          <table class="note-table" id="accompTable">
+            <thead>
+              <tr><th style="width:42px">#</th><th style="width:150px">弦（定弦）</th>
+                  <th style="width:110px">品 (0–12)</th><th style="width:120px">起拍 (1–32)</th>
+                  <th style="width:120px">时值 (拍)</th><th style="width:90px">音高</th>
+                  <th style="width:150px">操作</th></tr>
+            </thead>
+            <tbody id="accompRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="entry-actions">
+        <button id="analyzeBtn" class="btn btn-primary btn-lg" type="button">🔍 分析截音与撞弦</button>
+        <span class="action-note">分析后点击下方拍格即可合成试听该拍实际在响的音</span>
+      </div>
+    </section>
+
+    <!-- 2. 拍格试听 -->
+    <section class="card" aria-labelledby="beatTitle">
+      <div class="card-head">
+        <h2 id="beatTitle">② 逐拍试听（合成音）</h2>
+        <div class="scope-switch" role="tablist" aria-label="试听谱面版本">
+          <button class="scope-btn active" data-scope="original" type="button">原谱</button>
+          <button class="scope-btn" data-scope="new" type="button" disabled>新谱（修谱后）</button>
+        </div>
+      </div>
+      <div class="beat-toolbar">
+        <button id="playAllBtn" class="btn btn-small" type="button">▶ 播放当前谱实际音响</button>
+        <span id="beatHint" class="action-note">点击任意拍格，用 Web Audio 合成该拍实际在响的音；红点表示该拍发生截断/撞弦。</span>
+      </div>
+      <div id="beatGrid" class="beat-grid" aria-label="32 拍拍格"></div>
+      <div id="beatAudition" class="beat-audition" aria-live="polite">
+        <div class="beat-audition-empty">尚未选择拍：点击上方拍格试听。</div>
+      </div>
+    </section>
+
+    <!-- 3. 分析结果 -->
+    <section class="card" aria-labelledby="analysisTitle">
+      <div class="card-head">
+        <h2 id="analysisTitle">③ 截音 / 撞弦标注</h2>
+        <div id="analysisSummary" class="summary-chips"></div>
+      </div>
+      <div id="analysisError" class="alert alert-error" hidden></div>
+      <div class="table-scroll">
+        <table class="result-table" id="analysisTable">
+          <thead>
+            <tr><th>声部</th><th>谱面音</th><th>音高</th><th>起拍</th>
+                <th>谱面时值</th><th>实际时值</th><th>状态</th><th>原因</th>
+                <th>试听</th></tr>
+          </thead>
+          <tbody id="analysisBody">
+            <tr class="placeholder-row"><td colspan="9">录入乐谱后点击「分析截音与撞弦」。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. 修谱 -->
+    <section class="card card-repair" aria-labelledby="repairTitle">
+      <div class="card-head">
+        <h2 id="repairTitle">④ 自动修谱（保音高、保起拍）</h2>
+      </div>
+      <div class="rule-picker">
+        <label class="rule-option">
+          <input type="radio" name="repairRule" value="strings" />
+          <span class="rule-body">
+            <b>规则 A：改弦音符最少</b>
+            <span>优先靠缩短伴奏消冲突；必须改弦时，只改最少的音（改弦按等价音位重算品，音高不变）。</span>
+          </span>
+        </label>
+        <label class="rule-option">
+          <input type="radio" name="repairRule" value="beats" checked />
+          <span class="rule-body">
+            <b>规则 B：伴奏少响总拍数最少</b>
+            <span>优先让伴奏保留原时值（少缩短 0 拍）；用改弦把冲突音分到不同弦，改弦数作为同代价时的择优。</span>
+          </span>
+        </label>
+      </div>
+      <div class="entry-actions">
+        <button id="solveBtn" class="btn btn-success btn-lg" type="button">🛠 按所选规则修谱</button>
+        <span class="action-note">两条规则的两项代价都会列出，便于对照。</span>
+      </div>
+      <div id="solveStatus" class="alert" hidden></div>
+      <div id="repairResult"></div>
+    </section>
+
+    <footer class="footer">
+      <p>
+        规则要点：同弦后拨截断前音且前音不续响；同拍同弦撞弦只响旋律；
+        修后每音须响满新时值，音高与起拍不变。无解时保留原谱，分析与试听照常。
+      </p>
+      <p class="muted">Flask + 原生 JS + Web Audio · Docker Compose 启动：<code>docker compose up --build</code> → http://localhost:8000</p>
+    </footer>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

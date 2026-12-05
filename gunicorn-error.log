@@ -1,0 +1,16 @@
+[2026-12-05 03:42:23 +0000] [349] [INFO] Starting gunicorn 23.0.0
+[2026-12-05 03:42:23 +0000] [349] [INFO] Listening at: http://127.0.0.1:8000 (349)
+[2026-12-05 03:42:23 +0000] [349] [INFO] Using worker: sync
+[2026-12-05 03:42:23 +0000] [350] [INFO] Booting worker with pid: 350
+[2026-12-05 03:43:05 +0000] [350] [INFO] Worker exiting (pid: 350)
+[2026-12-05 03:43:05 +0000] [349] [INFO] Handling signal: term
+[2026-12-05 03:43:05 +0000] [349] [ERROR] Worker (pid:350) was sent SIGTERM!
+[2026-12-05 03:43:05 +0000] [349] [INFO] Shutting down: Master
+[2026-12-05 03:43:22 +0000] [368] [INFO] Starting gunicorn 23.0.0
+[2026-12-05 03:43:22 +0000] [368] [INFO] Listening at: http://127.0.0.1:8000 (368)
+[2026-12-05 03:43:22 +0000] [368] [INFO] Using worker: sync
+[2026-12-05 03:43:22 +0000] [369] [INFO] Booting worker with pid: 369
+[2026-12-05 03:53:22 +0000] [369] [INFO] Worker exiting (pid: 369)
+[2026-12-05 03:53:22 +0000] [368] [INFO] Handling signal: term
+[2026-12-05 03:53:22 +0000] [368] [ERROR] Worker (pid:369) was sent SIGTERM!
+[2026-12-05 03:53:22 +0000] [368] [INFO] Shutting down: Master
